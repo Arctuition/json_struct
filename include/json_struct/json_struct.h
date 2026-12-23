@@ -801,6 +801,9 @@ private:
 
   bool m_first;
   bool m_token_start;
+  // One entry per object or array being written, true for an object: every
+  // value inside an object is written with its name, an empty name too.
+  std::vector<bool> m_scope_is_object;
   SerializerOptions m_option;
 };
 
@@ -2129,12 +2132,30 @@ inline bool Serializer::write(const Token &in_token)
   {
     assert(m_option.depth() > 0);
     m_option.setDepth(m_option.depth() - 1);
+    if (!m_scope_is_object.empty())
+      m_scope_is_object.pop_back();
   }
+  const bool isMember = !isEnd && !m_scope_is_object.empty() && m_scope_is_object.back();
 
   bool shortcut_front = false;
   if (m_option.shiftSize() == 2 && !m_first)
   {
-    if (!m_token_start && !isEnd)
+    if (!m_token_start && !isEnd && m_option.tokenDelimiter().empty())
+    {
+      // skipDelimiter()/empty token delimiter: emit newline+indent WITHOUT the
+      // leading comma, matching the generic (non-shortcut) path.
+      if (m_option.depth() == 1)
+        shortcut_front = write(begining_literals.get<0>());
+      else if (m_option.depth() == 2)
+        shortcut_front = write(begining_literals.get<1>());
+      else if (m_option.depth() == 3)
+        shortcut_front = write(begining_literals.get<2>());
+      else if (m_option.depth() == 4)
+        shortcut_front = write(begining_literals.get<3>());
+      else if (m_option.depth() == 5)
+        shortcut_front = write(begining_literals.get<4>());
+    }
+    else if (!m_token_start && !isEnd)
     {
       if (m_option.depth() == 1)
         shortcut_front = write(begining_literals.get<5>());
@@ -2194,7 +2215,7 @@ inline bool Serializer::write(const Token &in_token)
         return false;
 
   }
-  if (token.name.size)
+  if (token.name.size || isMember)
   {
     if (!write(token.name_type, token.name))
       return false;
@@ -2218,6 +2239,7 @@ inline bool Serializer::write(const Token &in_token)
   if (m_token_start)
   {
     m_option.setDepth(m_option.depth() + 1);
+    m_scope_is_object.push_back(token.value_type == Type::ObjectStart);
   }
   return true;
 }
@@ -4676,8 +4698,11 @@ static void handle_json_escapes_in(const DataRef &ref, std::string &to_type)
     }
     to_type.insert(to_type.end(), it, next_it);
     size -= next_it - it;
-    if (!size)
+    if (size < 2)
     {
+      // A lone trailing backslash cannot begin a valid escape; drop it instead
+      // of underflowing size_t on the "size -= 2" below (which would turn the
+      // next memchr into an out-of-bounds read).
       break;
     }
     size -= 2;
@@ -4703,26 +4728,75 @@ static void handle_json_escapes_in(const DataRef &ref, std::string &to_type)
       }
       if (ok)
       {
-        if (hex[0] || hex[1] & 0x08)
+        unsigned int cp = (static_cast<unsigned int>(hex[0]) << 12) | (static_cast<unsigned int>(hex[1]) << 8) |
+                          (static_cast<unsigned int>(hex[2]) << 4) | static_cast<unsigned int>(hex[3]);
+        size_t hex_consumed = 4; // hex digits after the leading "\u"
+
+        // UTF-16 surrogate pair: a high surrogate (0xD800..0xDBFF) followed by
+        // "\uXXXX" with a low surrogate (0xDC00..0xDFFF) encodes one code point
+        // in the astral range. size still counts the bytes from next_it+2, of
+        // which 4 are the current hex digits, so a trailing "\uXXXX" needs 6 more.
+        if (cp >= 0xD800 && cp <= 0xDBFF && size >= 10 && next_it[6] == '\\' && next_it[7] == 'u')
         {
-          // code points: 0x0800 .. 0xffff
-          to_type.push_back(0xd0 | hex[0]);
-          to_type.push_back(0x80 | (hex[1] << 2) | ((hex[2] & 0x0c) >> 2));
-          to_type.push_back(0x80 | ((hex[2] & 0x03) << 4) | hex[3]);
+          unsigned char lo[4];
+          bool lo_ok = true;
+          for (int k = 0; lo_ok && k < 4; k++)
+          {
+            const char d = *(next_it + 8 + k);
+            if (d >= '0' && d <= '9')
+              lo[k] = (d - '0');
+            else if (d >= 'A' && d <= 'F')
+              lo[k] = (d - 'A') + 10;
+            else if (d >= 'a' && d <= 'f')
+              lo[k] = (d - 'a') + 10;
+            else
+              lo_ok = false;
+          }
+          unsigned int lo_cp = (static_cast<unsigned int>(lo[0]) << 12) | (static_cast<unsigned int>(lo[1]) << 8) |
+                               (static_cast<unsigned int>(lo[2]) << 4) | static_cast<unsigned int>(lo[3]);
+          if (lo_ok && lo_cp >= 0xDC00 && lo_cp <= 0xDFFF)
+          {
+            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo_cp - 0xDC00u);
+            hex_consumed = 10; // 4 high hex + "\u" + 4 low hex
+          }
         }
-        else if (hex[1] || hex[2] & 0x08)
+
+        if (cp >= 0xD800u && cp <= 0xDFFFu)
         {
-          // code points: 0x0080 .. 0x07ff
-          to_type.push_back(0xc0 | (hex[1] << 2) | ((hex[2] & 0x0c) >> 2));
-          to_type.push_back(0x80 | ((hex[2] & 0x03) << 4) | hex[3]);
+          // A surrogate that is not half of a pair encodes no character, and
+          // UTF-8 has no form for it: U+FFFD replaces it, as for invalid input.
+          to_type.push_back(static_cast<char>(0xef));
+          to_type.push_back(static_cast<char>(0xbf));
+          to_type.push_back(static_cast<char>(0xbd));
+        }
+        else if (cp >= 0x10000u)
+        {
+          // code points: 0x10000 .. 0x10ffff (4-byte)
+          to_type.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+          to_type.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+          to_type.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+          to_type.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        }
+        else if (cp >= 0x0800u)
+        {
+          // code points: 0x0800 .. 0xffff (3-byte)
+          to_type.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+          to_type.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+          to_type.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        }
+        else if (cp >= 0x0080u)
+        {
+          // code points: 0x0080 .. 0x07ff (2-byte)
+          to_type.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+          to_type.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
         }
         else
         {
-          // code points: 0x0000 .. 0x007f
-          to_type.push_back((hex[2] << 4) | hex[3]);
+          // code points: 0x0000 .. 0x007f (1-byte)
+          to_type.push_back(static_cast<char>(cp));
         }
-        it = next_it + 6; // advance past hex digits
-        size -= 4;
+        it = next_it + 2 + hex_consumed; // advance past "\u" and hex digits
+        size -= hex_consumed;
       }
       else
       {
@@ -4748,7 +4822,7 @@ static DataRef handle_json_escapes_out(const std::string &data, std::string &buf
   for (size_t i = 0; i < data.size(); i++)
   {
     const char cur = data[i];
-    if (static_cast<uint8_t>(cur) <= uint8_t('\r') || cur == '\"' || cur == '\\')
+    if (static_cast<uint8_t>(cur) < 0x20 || cur == '\"' || cur == '\\')
     {
       if (buffer.empty())
       {
@@ -4785,8 +4859,15 @@ static DataRef handle_json_escapes_out(const std::string &data, std::string &buf
         buffer += std::string("\\\\");
         break;
       default:
-        buffer.push_back(cur);
+      {
+        // JSON allows no control character raw inside a string; those without a
+        // short escape are written as \u00xx.
+        static const char hex_digits[] = "0123456789abcdef";
+        buffer += std::string("\\u00");
+        buffer.push_back(hex_digits[static_cast<uint8_t>(cur) >> 4]);
+        buffer.push_back(hex_digits[static_cast<uint8_t>(cur) & 0xf]);
         break;
+      }
       }
     }
   }
@@ -6640,6 +6721,12 @@ inline parse_string_error parseNumber(const char *number, size_t size, parsed_st
   set_end_ptr<T> setendptr(parsedString, current);
   int desimal_position = -1;
   bool increase_significand = true;
+  // Digits before the decimal point left out of a significand that holds all
+  // the precision it can: each one still multiplies the value by ten.
+  int dropped_whole_digits = 0;
+  // Zeros after the decimal point and before the first significant digit:
+  // each one divides the value by ten.
+  int leading_fraction_zeros = 0;
 
   parsedString.negative = false;
   parsedString.inf = 0;
@@ -6668,7 +6755,13 @@ inline parse_string_error parseNumber(const char *number, size_t size, parsed_st
     {
       if (desimal_position >= 0)
         return parse_string_error::multiple_commas;
-      desimal_position = parsedString.significand_digit_count;
+      desimal_position = parsedString.significand_digit_count + dropped_whole_digits;
+    }
+    else if (parsedString.significand == 0 && *current == '0')
+    {
+      // A leading zero is no significant digit.
+      if (desimal_position >= 0)
+        leading_fraction_zeros++;
     }
     else
     {
@@ -6695,6 +6788,14 @@ inline parse_string_error parseNumber(const char *number, size_t size, parsed_st
           parsedString.significand = parsedString.significand * T(10) + T(digit);
           parsedString.significand_digit_count++;
         }
+        else if (desimal_position < 0)
+        {
+          dropped_whole_digits++;
+        }
+      }
+      else if (desimal_position < 0)
+      {
+        dropped_whole_digits++;
       }
     }
     current++;
@@ -6702,9 +6803,9 @@ inline parse_string_error parseNumber(const char *number, size_t size, parsed_st
   if (*current != 'e' && *current != 'E')
   {
     if (desimal_position >= 0)
-      parsedString.exp = desimal_position - parsedString.significand_digit_count;
+      parsedString.exp = desimal_position - parsedString.significand_digit_count - leading_fraction_zeros;
     else
-      parsedString.exp = 0;
+      parsedString.exp = dropped_whole_digits;
     return parse_string_error::ok;
   }
   current++;
@@ -6745,9 +6846,9 @@ inline parse_string_error parseNumber(const char *number, size_t size, parsed_st
     exponent = -exponent;
 
   if (desimal_position >= 0)
-    parsedString.exp = desimal_position - parsedString.significand_digit_count + exponent;
+    parsedString.exp = desimal_position - parsedString.significand_digit_count - leading_fraction_zeros + exponent;
   else
-    parsedString.exp = exponent;
+    parsedString.exp = dropped_whole_digits + exponent;
   return parse_string_error::ok;
 }
 
@@ -6810,6 +6911,14 @@ inline T convertToNumber(const parsed_string<SignificandType> &parsed)
   assign_significand_to_float_conversion_type(parsed, a);
   int desimal_exponent = parsed.exp;
   auto binary_exponent = float_info<T>::str_to_float_binary_exponent_init();
+  // A significand that reaches into the top bits of the conversion type, as
+  // one of 19 or 20 digits does in a float's 64 bits, loses its lowest bits
+  // first, as each product of a multiplication by ten below does.
+  while (float_info<T>::conversion_type_has_mask(a))
+  {
+    right_shift(a);
+    binary_exponent++;
+  }
   for (; desimal_exponent > 0; desimal_exponent--)
   {
     left_shift(a);
@@ -7039,6 +7148,16 @@ struct TypeHandler<double>
 
   static inline void from(const double &d, Token &token, Serializer &serializer)
   {
+    if (std::isnan(d) || std::isinf(d))
+    {
+      // JSON has no NaN/Infinity literal; emit null so the output stays valid JSON
+      // instead of the bare "nan"/"inf" text ft::ryu produces.
+      static const char nullChar[] = "null";
+      token.value_type = Type::Null;
+      token.value = DataRef(nullChar);
+      serializer.write(token);
+      return;
+    }
     // char buf[1/*'-'*/ + (DBL_MAX_10_EXP+1)/*308+1 digits*/ + 1/*'.'*/ + 6/*Default? precision*/ + 1/*\0*/];
     char buf[32];
     int size;
@@ -7072,6 +7191,15 @@ struct TypeHandler<float>
 
   static inline void from(const float &f, Token &token, Serializer &serializer)
   {
+    if (std::isnan(f) || std::isinf(f))
+    {
+      // JSON has no NaN/Infinity literal; emit null so the output stays valid JSON.
+      static const char nullChar[] = "null";
+      token.value_type = Type::Null;
+      token.value = DataRef(nullChar);
+      serializer.write(token);
+      return;
+    }
     char buf[16];
     int size;
     size = Internal::ft::ryu::to_buffer(f, buf, sizeof(buf));
@@ -7274,6 +7402,12 @@ struct TypeHandler<std::optional<T>>
 public:
   static inline Error to(std::optional<T> &to_type, ParseContext &context)
   {
+    if (std::is_floating_point<T>::value && context.token.value_type == Type::Null)
+    {
+      // null is what a floating point number that is not finite is written as.
+      to_type.reset();
+      return Error::NoError;
+    }
     to_type.emplace();
     return TypeHandler<T>::to(to_type.value(), context);
   }
@@ -7505,7 +7639,7 @@ public:
     while (context.token.value_type != JS::Type::ArrayEnd)
     {
 
-      bool toBool;
+      bool toBool = false; // TypeHandler<bool>::to leaves this unwritten on parse failure
       error = TypeHandler<bool>::to(toBool, context);
       to_type.push_back(toBool);
       if (error != JS::Error::NoError)
@@ -8199,7 +8333,9 @@ struct TypeHandlerMap
       return error;
     while (context.token.value_type != Type::ObjectEnd)
     {
-      Key key(context.token.name.data, context.token.name.size);
+      std::string str;
+      Internal::handle_json_escapes_in(context.token.name, str);
+      Key key(str.data(), str.size());
       Value v;
       error = TypeHandler<Value>::to(v, context);
       to_type[std::move(key)] = std::move(v);
@@ -8218,7 +8354,8 @@ struct TypeHandlerMap
     serializer.write(token);
     for (auto it = from.begin(); it != from.end(); ++it)
     {
-      token.name = DataRef(it->first);
+      std::string buffer;
+      token.name = Internal::handle_json_escapes_out(it->first, buffer);
       token.name_type = Type::String;
       TypeHandler<Value>::from(it->second, token, serializer);
     }

@@ -52,4 +52,44 @@ TEST_CASE("json_struct_float", "[json_struct][float]")
   // context.parseTo(missing);
   // std::string out = JS::serializeStruct(missing);
 }
+
+struct Numbers
+{
+  double d = -1;
+  float f = -1;
+  JS_OBJ(d, f);
+};
+
+static Numbers parseNumbers(const std::string &number)
+{
+  std::string json = "{\"d\":" + number + ",\"f\":" + number + "}";
+  JS::ParseContext context(json);
+  Numbers numbers;
+  REQUIRE(context.parseTo(numbers) == JS::Error::NoError);
+  return numbers;
+}
+
+TEST_CASE("leading_zero_digits", "[json_struct][float]")
+{
+  // Nineteen zero digits once filled the significand with nothing but zeros,
+  // and the next digit divided by it.
+  REQUIRE(parseNumbers("0.0000000000000000000").d == 0.0);
+  REQUIRE(parseNumbers("0.00000000000000000000000").f == 0.0f);
+  REQUIRE(parseNumbers("00000000000000000000").d == 0.0);
+  REQUIRE(parseNumbers("0.0000000000000000005").d == 5e-19);
+  REQUIRE(parseNumbers("0.0000000000000000005").f == 5e-19f);
+  REQUIRE(parseNumbers("-0.000000000000000000000012345").d == -1.2345e-23);
+  REQUIRE(parseNumbers("0.0000000000000000000000000000000000000001e40").d == 1.0);
+  REQUIRE(parseNumbers("0.00012345678901234567890").d == 0.00012345678901234567890);
+}
+
+TEST_CASE("twenty_or_more_digits_before_the_point", "[json_struct][float]")
+{
+  REQUIRE(parseNumbers("100000000000000000000").d == 1e20);
+  REQUIRE(parseNumbers("18446744073709551616").d == 18446744073709551616.0);
+  REQUIRE(parseNumbers("123456789012345678901234").d == 123456789012345678901234.0);
+  REQUIRE(parseNumbers("12345678901234567890.5").d == 12345678901234567890.5);
+  REQUIRE(parseNumbers("100000000000000000000").f == 1e20f);
+  REQUIRE(parseNumbers("1234567890123456789012e-2").d == 12345678901234567890.12);
+}
 } // namespace

@@ -59,4 +59,43 @@ TEST_CASE("test_optional", "[json_struct]")
   }
 #endif
 }
+
+#ifdef JS_STD_OPTIONAL
+struct OptionalNumbers
+{
+  std::optional<double> d = 1.0;
+  std::optional<float> f = 1.0f;
+  JS_OBJ(d, f);
+};
+
+struct PlainNumbers
+{
+  double d = 1.0;
+  float f = 1.0f;
+  JS_OBJ(d, f);
+};
+
+TEST_CASE("null_into_floating_point", "[json_struct][optional]")
+{
+  // A number that is not finite is written as null, which an optional number
+  // reads as empty; a plain number has no value to take from it.
+  OptionalNumbers in;
+  in.d = std::numeric_limits<double>::quiet_NaN();
+  in.f = std::numeric_limits<float>::infinity();
+  std::string out = JS::serializeStruct(in, JS::SerializerOptions(JS::SerializerOptions::Compact));
+  REQUIRE(out == "{\"d\":null,\"f\":null}");
+
+  OptionalNumbers back;
+  JS::ParseContext context(out);
+  REQUIRE(context.parseTo(back) == JS::Error::NoError);
+  REQUIRE(!back.d.has_value());
+  REQUIRE(!back.f.has_value());
+
+  PlainNumbers plain;
+  JS::ParseContext plain_double("{\"d\":null}");
+  REQUIRE(plain_double.parseTo(plain) == JS::Error::FailedToParseDouble);
+  JS::ParseContext plain_float("{\"f\":null}");
+  REQUIRE(plain_float.parseTo(plain) == JS::Error::FailedToParseFloat);
+}
+#endif
 } // namespace
